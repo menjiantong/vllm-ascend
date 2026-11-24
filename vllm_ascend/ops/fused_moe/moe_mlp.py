@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 
 
+import os
+
 import torch
 import torch_npu
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -111,6 +113,19 @@ def _unified_apply_activation(
         hidden_states = torch.nn.functional.gelu(gate, approximate="tanh") * up
     else:
         if mlp_compute_input.swiglu_limit > 0:
+            # VLLM_ASCEND_CLIPPED_SWIGLU_FUSED=1: fused op replaces the
+            # chunk + 2x clamp_ + npu_swiglu chain (~68us -> ~12us per call).
+            # This else-branch is what DSV4.1 shared experts actually run in
+            # decode graphs; the SiluAndMulWithClamp/adaptor paths are not
+            # used by the fused-MoE runner.
+            if os.environ.get("VLLM_ASCEND_CLIPPED_SWIGLU_FUSED", "0") == "1":
+                return torch_npu.npu_clipped_swiglu(
+                    hidden_states,
+                    interleaved=False,
+                    alpha=mlp_compute_input.swiglu_alpha,
+                    limit=mlp_compute_input.swiglu_limit,
+                    bias=mlp_compute_input.swiglu_beta,
+                )
             gate, up = hidden_states.chunk(2, dim=-1)
             gate.clamp_(max=mlp_compute_input.swiglu_limit)
             up.clamp_(min=-mlp_compute_input.swiglu_limit, max=mlp_compute_input.swiglu_limit)

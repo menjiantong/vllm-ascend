@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import os
+
 import torch
 import torch_npu
 from vllm.model_executor.layers.activation import (
@@ -41,6 +43,20 @@ class AscendSiluAndMul(SiluAndMul):
 
 
 class AscendSiluAndMulWithClamp(SiluAndMulWithClamp):
+    def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+        # VLLM_ASCEND_CLIPPED_SWIGLU_FUSED=1: compilation mode 3 captures
+        # forward_native (not forward_oot) into decode graphs, so the fused
+        # op must be injected here to take effect on the decode path.
+        if os.environ.get("VLLM_ASCEND_CLIPPED_SWIGLU_FUSED", "0") == "1":
+            return torch_npu.npu_clipped_swiglu(
+                x,
+                interleaved=False,
+                alpha=self.alpha,
+                limit=self.swiglu_limit,
+                bias=self.beta,
+            )
+        return super().forward_native(x)
+
     def forward_oot(self, x: torch.Tensor) -> torch.Tensor:
         # Dispatched through the device adaptor: A5 and 310P keep an eager fallback here.
         out = DeviceOperator.clipped_swiglu(

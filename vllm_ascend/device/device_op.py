@@ -1500,6 +1500,18 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         swiglu_alpha: float,
         swiglu_beta: float,
     ) -> torch.Tensor:
+        # VLLM_ASCEND_CLIPPED_SWIGLU_FUSED=1: 用 torch_npu 融合算子替代
+        # 5-kernel eager 链（Slice+ClipByValue+ViewCopy+ClipMinMax+SwiGlu，
+        # ~68.6us/层/步 -> ~12us）。910C 上 standalone 验证：bf16 单 ULP 级
+        # 舍入差异（native 链逐 op 舍入 vs 融合单次的差异），9-11x 提速。
+        if os.environ.get("VLLM_ASCEND_CLIPPED_SWIGLU_FUSED", "0") == "1":
+            return torch_npu.npu_clipped_swiglu(
+                hidden_states,
+                interleaved=False,
+                alpha=swiglu_alpha,
+                limit=swiglu_limit,
+                bias=swiglu_beta,
+            )
         hidden_size = hidden_states.shape[-1] // 2
         gate = hidden_states[..., :hidden_size].clamp(max=swiglu_limit)
         up = hidden_states[..., hidden_size:].clamp(
