@@ -1,0 +1,6 @@
+pr: 1
+entries:
+  - category: feature
+    text: Added an opt-in DeepSeek V4.1 TP1 rollout mode with shared host Engram shards, in-place NZ expert weight updates and HCCL metadata reduction.
+    model: DeepSeek-V4.1
+    hardware: [A3]
