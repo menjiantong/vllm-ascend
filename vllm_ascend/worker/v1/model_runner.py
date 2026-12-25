@@ -121,6 +121,7 @@ from vllm.v1.worker.utils import (
 )
 
 # yapf: enable
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_c8_mxfp import (
     AscendC8MXFPAttentionBackendImpl,
@@ -864,7 +865,16 @@ class NPUModelRunner(GPUModelRunner):
         packed_tensor = torch.zeros(2, self.dp_size, device="cpu", dtype=torch.int32)
         packed_tensor[0][self.dp_rank] = num_tokens
         packed_tensor[1][self.dp_rank] = cudagraph_mode.value
-        dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
+        if envs_ascend.VLLM_ASCEND_DSV41_TP1:
+            # Keep the same metadata SUM and use the DP device communicator.
+            dp_group = get_dp_group().device_group
+            if dist.get_backend(dp_group) != "hccl":
+                raise RuntimeError("TP1 rollout metadata requires an HCCL DP group")
+            packed_npu = packed_tensor.to(self.device)
+            dist.all_reduce(packed_npu, group=dp_group)
+            packed_tensor = packed_npu.cpu()
+        else:
+            dist.all_reduce(packed_tensor, group=get_dp_group().cpu_group)
 
         # Unpack the results
         num_tokens_across_dp = packed_tensor[0, :]

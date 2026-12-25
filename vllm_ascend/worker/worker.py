@@ -666,6 +666,10 @@ class NPUWorker(WorkerBase):
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             with set_current_vllm_config(self.vllm_config):
                 self.model_runner.profile_run(randomize_inputs=randomize_inputs)
+            if envs_ascend.VLLM_ASCEND_DSV41_TP1:
+                # The private KV pool cannot reuse inactive profiling blocks.
+                torch.npu.synchronize(self.device)
+                torch.npu.empty_cache()
             logger.info(
                 "Initial free memory %.2f GiB, reserved %.2f GiB for KV Cache "
                 "as specified by kv_cache_memory_bytes, skipping memory profiling. "

@@ -14,6 +14,7 @@ storage and lookup; upstream rank selection and hash gathering are reused:
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import torch
@@ -25,13 +26,14 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
-from vllm.distributed.parallel_state import get_tp_group, in_the_same_node_as
+from vllm.distributed.parallel_state import get_node_count, get_tp_group, in_the_same_node_as
 from vllm.logger import logger
 from vllm.model_executor.utils import set_weight_attrs
 
 # Upstream #56741 normalized the V4.1 model package name.
 from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
 
+from vllm_ascend import envs as envs_ascend
 from vllm_ascend.host_numa import host_alloc_spread_ctx
 
 from .npu import (
@@ -48,6 +50,41 @@ from .parallel import (
     get_engram_dp_group,
     get_engram_dp_size,
 )
+
+
+def _peer_ranks(rank: int, shard_rank: int, group_size: int, world_size: int, nodes: int) -> list[int]:
+    """Collect ranks with the same head slice within one contiguous, homogeneous node."""
+    if nodes < 1 or world_size < 1 or world_size % nodes or group_size < 1:
+        raise ValueError(f"Bad Engram topology: {nodes=} {group_size=} {world_size=}")
+    local_size = world_size // nodes
+    if local_size % group_size or not 0 <= rank < world_size or rank % group_size != shard_rank:
+        raise ValueError(f"Bad Engram shard layout: {rank=} {shard_rank=} {group_size=} {local_size=}")
+    start = rank // local_size * local_size
+    return list(range(start + shard_rank, start + local_size, group_size))
+
+
+def _paired_storage_group(edp, shard_rank: int, layout: tuple):
+    ranks = _peer_ranks(dist.get_rank(), shard_rank, edp.world_size, dist.get_world_size(), get_node_count())
+    # Keep the same host mapping even with one reader (one EDP group
+    # per node). Registering an aclrtMallocHost allocation again fails
+    # on this runtime. A singleton Gloo group never exchanges lookup IDs.
+    # One CPU-only group per distinct local slice, reused across both layers.
+    # Cache lifetime follows the current EDP coordinator.
+    pair = getattr(edp, "_local_storage_pair", None)
+    if pair is None:
+        cpu = dist.new_group(ranks=ranks, backend="gloo", use_local_synchronization=True)
+        if not all(in_the_same_node_as(cpu)):
+            raise ValueError("Engram readers must be on the same host")
+        pair = SimpleNamespace(cpu_group=cpu, rank_in_group=dist.get_rank(cpu), world_size=len(ranks))
+        edp._local_storage_pair = pair
+    if dist.get_process_group_ranks(pair.cpu_group) != ranks:
+        raise ValueError("Changed Engram storage group")
+    configs = [None] * pair.world_size
+    dist.all_gather_object(configs, layout, group=pair.cpu_group)
+    if configs != [layout] * pair.world_size:
+        raise ValueError(f"Incompatible Engram readers {configs}")
+    logger.info("Paired Engram backing: ranks=%s layout=%s", ranks, layout)
+    return pair
 
 
 class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
@@ -111,6 +148,16 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         self.vocab_start_idx = sum(head_sizes[: self.head_start])
         self.vocab_end_idx = sum(head_sizes[: self.head_start + self.part_n_hash_cols])
         self.part_num_embeddings = self.vocab_end_idx - self.vocab_start_idx
+        if envs_ascend.VLLM_ASCEND_DSV41_TP1 and not dp_shared_memory and self.cpu_offload:
+            if (
+                self.tp_size != 1
+                or group is None
+                or group.world_size != self.dp_size
+                or storage_dtype != torch.bfloat16
+            ):
+                raise ValueError("Shared Engram storage requires BF16, TP1 and a node-local lookup group")
+            layout = (layer_hash_index, self.vocab_start_idx, self.vocab_end_idx, self.dim, str(storage_dtype))
+            self._storage_pair = _paired_storage_group(group, head_rank, layout)
         weight, scales = self._allocate_weights()
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.weight_scale_inv = nn.Parameter(scales, requires_grad=False) if scales is not None else None
@@ -161,6 +208,11 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
             return self.tp_size, get_tensor_model_parallel_rank()
         return self.tp_size * self.dp_size, engram_head_shard_rank()
 
+    @property
+    def _storage_group(self):
+        # Sharing a physical slice must not change who exchanges lookup IDs.
+        return getattr(self, "_storage_pair", self._shared_group)
+
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         # [1110] 大表“分配 + 首次填充”按 rank 摊到 NUMA 节点（默认 no-op）。
         with host_alloc_spread_ctx():
@@ -180,12 +232,12 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
                 torch.zeros(codes_shape, dtype=self.storage_dtype, device=device),
                 torch.zeros(scales_shape, dtype=self.scale_dtype, device=device) if quantized else None,
             )
-        if self._shared_group is not None:
+        if self._storage_group is not None:
             # One physical copy of the mapped range, registered by each
             # rank in the sharing group.
-            self._codes_uva = SharedUvaBuffer(codes_shape, self.storage_dtype, device, self._shared_group)
+            self._codes_uva = SharedUvaBuffer(codes_shape, self.storage_dtype, device, self._storage_group)
             if quantized:
-                self._scales_uva = SharedUvaBuffer(scales_shape, self.scale_dtype, device, self._shared_group)
+                self._scales_uva = SharedUvaBuffer(scales_shape, self.scale_dtype, device, self._storage_group)
             return self._codes_uva.tensor, self._scales_uva.tensor if self._scales_uva is not None else None
         self._codes_uva = HostUvaBuffer(codes_shape, self.storage_dtype, device)
         if quantized:
@@ -251,17 +303,23 @@ class AscendParallelEngramEmbedding(ParallelEngramEmbedding):
         Shared head slices have one writer per DP x PCP group. The final CPU
         collective synchronizes writes and propagates loading failures.
         """
-        if self._shared_group is None:
+        if self._storage_group is None:
             self._load_into_storage(model_path, key, chunk_rows)
             return
         error = None
-        if self._shared_group.rank_in_group == 0:
+        if self._storage_group is not self._shared_group:
+            sources = [None] * self._storage_group.world_size
+            source = (str(Path(model_path).resolve()), key)
+            dist.all_gather_object(sources, source, group=self._storage_group.cpu_group)
+            if sources != [source] * self._storage_group.world_size:
+                raise ValueError("Engram peers requested different checkpoints or layer names")
+        if self._storage_group.rank_in_group == 0:
             try:
                 self._load_into_storage(model_path, key, chunk_rows)
             except Exception as exc:  # noqa: BLE001 - propagated to every rank
                 error = f"{type(exc).__name__}: {exc}"
-        errors: list[str | None] = [None] * self._shared_group.world_size
-        dist.all_gather_object(errors, error, group=self._shared_group.cpu_group)
+        errors: list[str | None] = [None] * self._storage_group.world_size
+        dist.all_gather_object(errors, error, group=self._storage_group.cpu_group)
         failures = "; ".join(f"rank {rank}: {failure}" for rank, failure in enumerate(errors) if failure is not None)
         if failures:
             raise RuntimeError(f"Engram shared load failed: {failures}")

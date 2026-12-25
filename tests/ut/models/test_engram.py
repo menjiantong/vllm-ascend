@@ -459,3 +459,66 @@ def test_uva_pointer_tables_survive_level2_sleep_as_buffers(monkeypatch):
     device_table = build(None, None)
     assert "_codes_uva_ptrs" not in dict(device_table.named_buffers())
     assert "_scales_uva_ptrs" not in dict(device_table.named_buffers())
+
+
+@pytest.mark.parametrize("nodes,devices,edp", [(4, 16, 8), (6, 16, 8), (8, 16, 8), (8, 8, 8), (4, 12, 12)])
+def test_tp1_engram_storage_pairs(nodes, devices, edp):
+    world = nodes * devices
+    for rank in range(world):
+        readers = embedding_mod._peer_ranks(rank, rank % edp, edp, world, nodes)
+        assert rank in readers and len(readers) == devices // edp
+        assert all(r % edp == rank % edp and r // devices == rank // devices for r in readers)
+    for args in [(-1, 7, 8, 64, 4), (64, 0, 8, 64, 4), (1, 2, 8, 64, 4), (0, 0, 6, 64, 4), (0, 0, 8, 64, 5)]:
+        with pytest.raises(ValueError, match="Engram"):
+            embedding_mod._peer_ranks(*args)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_engram_storage_pair_keeps_lookup_shards(monkeypatch, tmp_path, enabled):
+    cls = embedding_mod.AscendParallelEngramEmbedding
+    monkeypatch.setattr(embedding_mod.envs_ascend, "VLLM_ASCEND_DSV41_TP1", enabled)
+    monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda pg: [True])
+    monkeypatch.setattr(embedding_mod, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(embedding_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_group", lambda: SimpleNamespace(cpu_group=object(), world_size=8))
+    monkeypatch.setattr(embedding_mod, "get_engram_dp_size", lambda: 8)
+    monkeypatch.setattr(embedding_mod, "engram_head_shard_rank", lambda: 3)
+    monkeypatch.setattr(cls, "_allocate_weights", lambda t: (torch.empty(t.part_num_embeddings, 64), None))
+    write = Mock()
+    monkeypatch.setattr(cls, "_load_into_storage", write)
+
+    def gather(out, source, group):
+        out[:] = [source, source]
+
+    monkeypatch.setattr(embedding_mod.dist, "all_gather_object", gather)
+    for rank in [0, 1]:
+        pair = SimpleNamespace(cpu_group=object(), world_size=2, rank_in_group=rank)
+        monkeypatch.setattr(embedding_mod, "_paired_storage_group", Mock(return_value=pair))
+        table = cls(24, 64, [1] * 24, 0, cpu_offload=True, storage_dtype=torch.bfloat16)
+        assert table._shared_group is None
+        assert table._storage_group is (pair if enabled else None)
+        assert (table.dp_size, table.vocab_start_idx, table.vocab_end_idx) == (8, 9, 12)
+        table.load_checkpoint(tmp_path, "layer.0")
+    assert write.call_count == (1 if enabled else 2)
+
+
+def test_engram_storage_checks_reader_compatibility(monkeypatch):
+    monkeypatch.setattr(embedding_mod, "get_node_count", lambda: 4)
+    group = SimpleNamespace(world_size=8)
+    cpu = object()
+    new_group = Mock(return_value=cpu)
+    monkeypatch.setattr(embedding_mod.dist, "new_group", new_group)
+    monkeypatch.setattr(embedding_mod.dist, "get_rank", lambda pg=None: 0 if pg is cpu else 16)
+    monkeypatch.setattr(embedding_mod.dist, "get_world_size", lambda: 64)
+    monkeypatch.setattr(embedding_mod.dist, "get_process_group_ranks", lambda pg: [16, 24])
+    monkeypatch.setattr(embedding_mod, "in_the_same_node_as", lambda pg: [True, True])
+
+    def gather(out, layout, group):
+        out[:] = [layout, (1, 0, 10)]
+
+    monkeypatch.setattr(embedding_mod.dist, "all_gather_object", gather)
+    pair = embedding_mod._paired_storage_group(group, 0, (1, 0, 10))
+    assert pair.cpu_group is cpu
+    with pytest.raises(ValueError, match="Incompatible Engram readers"):
+        embedding_mod._paired_storage_group(group, 0, (1, 10, 20))
+    new_group.assert_called_once_with(ranks=[16, 24], backend="gloo", use_local_synchronization=True)
